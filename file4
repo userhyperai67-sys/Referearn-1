@@ -1,0 +1,11 @@
+{
+    "name": "telegram-earning-bot",
+    "description": "Telegram Earning Bot with Webhook Support",
+    "type": "project",
+    "require": {
+        "php": ">=7.4"
+    },
+    "scripts": {
+        "start": "php -S 0.0.0.0:8080 -t ."
+    }
+}

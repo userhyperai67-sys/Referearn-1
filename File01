@@ -1,0 +1,482 @@
+<?php
+// Bot configuration
+define('BOT_TOKEN', getenv('BOT_TOKEN') ?: 'Place_Your_Token_Here');
+define('API_URL', 'https://api.telegram.org/bot' . BOT_TOKEN . '/');
+define('USERS_FILE', 'users.json');
+define('ERROR_LOG', 'error.log');
+
+// Get webhook info
+function getWebhookInfo() {
+    try {
+        $response = file_get_contents(API_URL . 'getWebhookInfo');
+        return json_decode($response, true);
+    } catch (Exception $e) {
+        logError("Get webhook info failed: " . $e->getMessage());
+        return null;
+    }
+}
+
+// Set webhook
+function setWebhook($url) {
+    try {
+        $webhookUrl = $url . '/webhook.php';
+        $response = file_get_contents(API_URL . "setWebhook?url=" . urlencode($webhookUrl));
+        $result = json_decode($response, true);
+        
+        if ($result && $result['ok']) {
+            logError("Webhook set successfully to: $webhookUrl");
+            return true;
+        } else {
+            logError("Webhook set failed: " . ($result['description'] ?? 'Unknown error'));
+            return false;
+        }
+    } catch (Exception $e) {
+        logError("Set webhook failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Error logging
+function logError($message) {
+    $timestamp = date('Y-m-d H:i:s');
+    file_put_contents(ERROR_LOG, "[$timestamp] $message\n", FILE_APPEND);
+}
+
+// Data management
+function loadUsers() {
+    try {
+        if (!file_exists(USERS_FILE)) {
+            file_put_contents(USERS_FILE, json_encode([]));
+            chmod(USERS_FILE, 0777);
+        }
+        $content = file_get_contents(USERS_FILE);
+        return json_decode($content, true) ?: [];
+    } catch (Exception $e) {
+        logError("Load users failed: " . $e->getMessage());
+        return [];
+    }
+}
+
+function saveUsers($users) {
+    try {
+        file_put_contents(USERS_FILE, json_encode($users, JSON_PRETTY_PRINT));
+        return true;
+    } catch (Exception $e) {
+        logError("Save users failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Message sending with inline keyboard
+function sendMessage($chat_id, $text, $keyboard = null) {
+    try {
+        $params = [
+            'chat_id' => $chat_id,
+            'text' => $text,
+            'parse_mode' => 'HTML'
+        ];
+        
+        if ($keyboard) {
+            $params['reply_markup'] = json_encode([
+                'inline_keyboard' => $keyboard
+            ]);
+        }
+        
+        $url = API_URL . 'sendMessage?' . http_build_query($params);
+        $response = file_get_contents($url);
+        return true;
+    } catch (Exception $e) {
+        logError("Send message failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Answer callback query
+function answerCallbackQuery($callback_id, $text = null, $show_alert = false) {
+    try {
+        $params = [
+            'callback_query_id' => $callback_id,
+            'show_alert' => $show_alert
+        ];
+        if ($text) {
+            $params['text'] = $text;
+        }
+        $url = API_URL . 'answerCallbackQuery?' . http_build_query($params);
+        file_get_contents($url);
+        return true;
+    } catch (Exception $e) {
+        logError("Answer callback failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Main keyboard
+function getMainKeyboard() {
+    return [
+        [
+            ['text' => '💰 Earn', 'callback_data' => 'earn'], 
+            ['text' => '💳 Balance', 'callback_data' => 'balance']
+        ],
+        [
+            ['text' => '🏆 Leaderboard', 'callback_data' => 'leaderboard'], 
+            ['text' => '👥 Referrals', 'callback_data' => 'referrals']
+        ],
+        [
+            ['text' => '🏧 Withdraw', 'callback_data' => 'withdraw'], 
+            ['text' => '❓ Help', 'callback_data' => 'help']
+        ]
+    ];
+}
+
+// Process commands and callbacks
+function processUpdate($update) {
+    $users = loadUsers();
+    
+    // Handle message updates
+    if (isset($update['message'])) {
+        $chat_id = $update['message']['chat']['id'];
+        $text = trim($update['message']['text'] ?? '');
+        $username = $update['message']['chat']['username'] ?? $chat_id;
+        $first_name = $update['message']['chat']['first_name'] ?? '';
+        $last_name = $update['message']['chat']['last_name'] ?? '';
+        $full_name = trim($first_name . ' ' . $last_name);
+        
+        // Create new user if doesn't exist
+        if (!isset($users[$chat_id])) {
+            $users[$chat_id] = [
+                'username' => $username,
+                'full_name' => $full_name,
+                'balance' => 0,
+                'last_earn' => 0,
+                'referrals' => 0,
+                'ref_code' => substr(md5($chat_id . time() . rand(1000, 9999)), 0, 8),
+                'referred_by' => null,
+                'joined_date' => date('Y-m-d H:i:s'),
+                'total_earned' => 0
+            ];
+            logError("New user created: $chat_id ($full_name)");
+        }
+        
+        // Update username and name if changed
+        if ($users[$chat_id]['username'] != $username || $users[$chat_id]['full_name'] != $full_name) {
+            $users[$chat_id]['username'] = $username;
+            $users[$chat_id]['full_name'] = $full_name;
+        }
+        
+        // Handle /start command
+        if (strpos($text, '/start') === 0) {
+            $ref = explode(' ', $text)[1] ?? null;
+            
+            // Process referral
+            if ($ref && !$users[$chat_id]['referred_by']) {
+                $referrer_found = false;
+                foreach ($users as $id => $user) {
+                    if (isset($user['ref_code']) && $user['ref_code'] === $ref && $id != $chat_id) {
+                        $users[$chat_id]['referred_by'] = $id;
+                        $users[$id]['referrals']++;
+                        $users[$id]['balance'] += 50;
+                        $users[$id]['total_earned'] += 50;
+                        
+                        // Notify referrer
+                        $referral_msg = "🎉 New referral! ✨\n\n" . $full_name . " joined using your referral link!\n+50 points added to your balance!";
+                        sendMessage($id, $referral_msg);
+                        
+                        // Notify new user
+                        $welcome_ref_msg = "🎁 You were referred by " . ($users[$id]['full_name'] ?: "User $id") . "!\nYou both get bonus points!";
+                        sendMessage($chat_id, $welcome_ref_msg);
+                        
+                        logError("Referral processed: $chat_id referred by $id");
+                        $referrer_found = true;
+                        break;
+                    }
+                }
+                if (!$referrer_found) {
+                    logError("Invalid referral code used: $ref by $chat_id");
+                }
+            }
+            
+            // Welcome message
+            $msg = "🤖 Welcome to Earning Bot, " . htmlspecialchars($full_name) . "!\n\n"
+                . "💰 Earn points every minute\n"
+                . "👥 Invite friends to earn bonuses\n"
+                . "🏧 Withdraw your earnings\n\n"
+                . "✨ Your referral code: <b>" . htmlspecialchars($users[$chat_id]['ref_code']) . "</b>\n\n"
+                . "📊 Current balance: <b>" . $users[$chat_id]['balance'] . "</b> points\n\n"
+                . "Use the buttons below to get started!";
+            
+            sendMessage($chat_id, $msg, getMainKeyboard());
+        }
+        // Handle other text messages
+        else {
+            $msg = "❓ Unknown command\n\n"
+                . "Please use the buttons below to interact with the bot.\n\n"
+                . "Commands:\n"
+                . "/start - Restart the bot\n"
+                . "💰 Earn - Get points every minute\n"
+                . "💳 Balance - Check your balance\n"
+                . "🏆 Leaderboard - View top earners\n"
+                . "👥 Referrals - Your referral info\n"
+                . "🏧 Withdraw - Cash out points\n"
+                . "❓ Help - Show this help";
+            
+            sendMessage($chat_id, $msg, getMainKeyboard());
+        }
+    }
+    // Handle callback queries (button presses)
+    elseif (isset($update['callback_query'])) {
+        $callback = $update['callback_query'];
+        $chat_id = $callback['message']['chat']['id'];
+        $data = $callback['data'];
+        $callback_id = $callback['id'];
+        $message_id = $callback['message']['message_id'];
+        $username = $callback['message']['chat']['username'] ?? $chat_id;
+        $first_name = $callback['message']['chat']['first_name'] ?? '';
+        $last_name = $callback['message']['chat']['last_name'] ?? '';
+        $full_name = trim($first_name . ' ' . $last_name);
+        
+        // Create user if doesn't exist (should not happen but just in case)
+        if (!isset($users[$chat_id])) {
+            $users[$chat_id] = [
+                'username' => $username,
+                'full_name' => $full_name,
+                'balance' => 0,
+                'last_earn' => 0,
+                'referrals' => 0,
+                'ref_code' => substr(md5($chat_id . time() . rand(1000, 9999)), 0, 8),
+                'referred_by' => null,
+                'joined_date' => date('Y-m-d H:i:s'),
+                'total_earned' => 0
+            ];
+        }
+        
+        // Process different button actions
+        switch ($data) {
+            case 'earn':
+                $time_diff = time() - $users[$chat_id]['last_earn'];
+                if ($time_diff < 60) {
+                    $remaining = 60 - $time_diff;
+                    $msg = "⏳ <b>Cooldown Active</b>\n\n"
+                        . "Please wait <b>$remaining</b> seconds before earning again!\n\n"
+                        . "💡 Tip: You can earn every 60 seconds.";
+                    answerCallbackQuery($callback_id, "Wait $remaining seconds", true);
+                } else {
+                    $earn = 10;
+                    $users[$chat_id]['balance'] += $earn;
+                    $users[$chat_id]['total_earned'] += $earn;
+                    $users[$chat_id]['last_earn'] = time();
+                    
+                    $msg = "✅ <b>Points Earned!</b>\n\n"
+                        . "💰 +$earn points\n\n"
+                        . "📊 New balance: <b>" . $users[$chat_id]['balance'] . "</b> points\n\n"
+                        . "⏰ Next earning available in 60 seconds.";
+                    
+                    answerCallbackQuery($callback_id, "You earned $earn points!");
+                    logError("User $chat_id earned $earn points. New balance: " . $users[$chat_id]['balance']);
+                }
+                break;
+                
+            case 'balance':
+                $next_earn_time = $users[$chat_id]['last_earn'] + 60;
+                $time_until_next = max(0, $next_earn_time - time());
+                $minutes = floor($time_until_next / 60);
+                $seconds = $time_until_next % 60;
+                
+                $msg = "💳 <b>Your Balance</b>\n\n"
+                    . "💰 Current points: <b>" . $users[$chat_id]['balance'] . "</b>\n"
+                    . "🏆 Total earned: <b>" . $users[$chat_id]['total_earned'] . "</b>\n"
+                    . "👥 Referrals: <b>" . $users[$chat_id]['referrals'] . "</b>\n\n"
+                    . "⏰ Next earn available in: <b>" . ($minutes > 0 ? $minutes . "m " : "") . $seconds . "s</b>\n\n"
+                    . "💎 Minimum withdrawal: <b>100</b> points";
+                
+                answerCallbackQuery($callback_id);
+                break;
+                
+            case 'leaderboard':
+                // Prepare leaderboard data
+                $leaderboard_data = [];
+                foreach ($users as $id => $user) {
+                    if (isset($user['balance']) && $user['balance'] > 0) {
+                        $leaderboard_data[$id] = [
+                            'balance' => $user['balance'],
+                            'name' => $user['full_name'] ?: $user['username'] ?: "User $id"
+                        ];
+                    }
+                }
+                
+                // Sort by balance descending
+                arsort($leaderboard_data);
+                $top_users = array_slice($leaderboard_data, 0, 10, true);
+                
+                if (empty($top_users)) {
+                    $msg = "🏆 <b>Leaderboard</b>\n\nNo users have points yet. Be the first to earn!";
+                } else {
+                    $msg = "🏆 <b>Top Earners Leaderboard</b>\n\n";
+                    $position = 1;
+                    $current_user_rank = null;
+                    $rank_position = 1;
+                    
+                    foreach ($leaderboard_data as $id => $user_data) {
+                        if ($position <= 10) {
+                            $medal = "";
+                            if ($position == 1) $medal = "🥇 ";
+                            elseif ($position == 2) $medal = "🥈 ";
+                            elseif ($position == 3) $medal = "🥉 ";
+                            else $medal = "$position. ";
+                            
+                            $display_name = htmlspecialchars(mb_substr($user_data['name'], 0, 20));
+                            $msg .= "$medal<b>$display_name</b>\n"
+                                  . "   💰 " . number_format($user_data['balance']) . " points\n\n";
+                        }
+                        
+                        if ($id == $chat_id) {
+                            $current_user_rank = $rank_position;
+                        }
+                        $rank_position++;
+                        $position++;
+                    }
+                    
+                    if ($current_user_rank && $current_user_rank > 10) {
+                        $msg .= "\n📊 <b>Your Rank: #$current_user_rank</b>\n"
+                              . "💰 Your balance: " . number_format($users[$chat_id]['balance']) . " points";
+                    }
+                }
+                
+                answerCallbackQuery($callback_id);
+                break;
+                
+            case 'referrals':
+                $referral_link = "https://t.me/" . BOT_TOKEN . "?start=" . $users[$chat_id]['ref_code'];
+                $referral_count = $users[$chat_id]['referrals'];
+                $bonus_earned = $referral_count * 50;
+                
+                $msg = "👥 <b>Referral Program</b>\n\n"
+                    . "✨ Your unique referral code:\n"
+                    . "<code>" . htmlspecialchars($users[$chat_id]['ref_code']) . "</code>\n\n"
+                    . "🔗 Your referral link:\n"
+                    . "<code>" . htmlspecialchars($referral_link) . "</code>\n\n"
+                    . "📊 Your stats:\n"
+                    . "👥 Referrals: <b>$referral_count</b>\n"
+                    . "💰 Bonus earned: <b>$bonus_earned</b> points\n\n"
+                    . "⭐ <b>Rewards:</b>\n"
+                    . "• 50 points per referral\n"
+                    . "• No limit on referrals\n\n"
+                    . "💡 Share your link with friends and earn points!";
+                
+                answerCallbackQuery($callback_id);
+                break;
+                
+            case 'withdraw':
+                $min_withdrawal = 100;
+                $current_balance = $users[$chat_id]['balance'];
+                
+                if ($current_balance < $min_withdrawal) {
+                    $needed = $min_withdrawal - $current_balance;
+                    $msg = "🏧 <b>Withdrawal</b>\n\n"
+                        . "❌ Insufficient balance!\n\n"
+                        . "💰 Your balance: <b>$current_balance</b> points\n"
+                        . "📉 Minimum required: <b>$min_withdrawal</b> points\n"
+                        . "⚡ Need <b>$needed</b> more points\n\n"
+                        . "💡 Keep earning and try again!";
+                    
+                    answerCallbackQuery($callback_id, "Insufficient balance for withdrawal", true);
+                } else {
+                    // Process withdrawal
+                    $amount = $current_balance;
+                    $users[$chat_id]['balance'] = 0;
+                    
+                    $msg = "🏧 <b>Withdrawal Request Submitted!</b>\n\n"
+                        . "✅ Amount: <b>$amount</b> points\n"
+                        . "📅 Date: " . date('Y-m-d H:i:s') . "\n\n"
+                        . "⏳ Your withdrawal request has been recorded.\n"
+                        . "Our team will process it within 24-48 hours.\n\n"
+                        . "Thank you for using our bot! 🙏";
+                    
+                    answerCallbackQuery($callback_id, "Withdrawal request submitted!");
+                    logError("Withdrawal requested: User $chat_id requested $amount points");
+                    
+                    // Notify admin (optional - add your admin chat ID here)
+                    // if (defined('ADMIN_CHAT_ID')) {
+                    //     $admin_msg = "🏧 New Withdrawal Request!\nUser: $full_name\nID: $chat_id\nAmount: $amount points";
+                    //     sendMessage(ADMIN_CHAT_ID, $admin_msg);
+                    // }
+                }
+                break;
+                
+            case 'help':
+                $msg = "❓ <b>Help & Information</b>\n\n"
+                    . "<b>💰 Earning Points:</b>\n"
+                    . "• Click 'Earn' button every 60 seconds\n"
+                    . "• Get 10 points per claim\n"
+                    . "• No daily limits\n\n"
+                    . "<b>👥 Referral System:</b>\n"
+                    . "• Share your referral link\n"
+                    . "• Get 50 points per referral\n"
+                    . "• Unlimited referrals\n\n"
+                    . "<b>🏧 Withdrawals:</b>\n"
+                    . "• Minimum: 100 points\n"
+                    . "• Processed within 24-48 hours\n"
+                    . "• Contact admin for payment methods\n\n"
+                    . "<b>📊 Commands:</b>\n"
+                    . "/start - Restart the bot\n\n"
+                    . "❓ Need more help? Contact @YourSupportUsername";
+                
+                answerCallbackQuery($callback_id);
+                break;
+                
+            default:
+                $msg = "⚠️ <b>Invalid Option</b>\n\n"
+                    . "Please use the buttons below to interact with the bot.\n\n"
+                    . "If you see this message, please restart the bot with /start";
+                
+                answerCallbackQuery($callback_id, "Invalid option selected", true);
+                break;
+        }
+        
+        // Send the response message
+        sendMessage($chat_id, $msg, getMainKeyboard());
+    }
+    
+    // Save updated user data
+    saveUsers($users);
+}
+
+// Handle incoming webhook
+function handleWebhook() {
+    // Log incoming request for debugging (optional)
+    // logError("Webhook triggered: " . date('Y-m-d H:i:s'));
+    
+    $input = file_get_contents('php://input');
+    
+    if (empty($input)) {
+        http_response_code(200);
+        echo "No update received";
+        return;
+    }
+    
+    $update = json_decode($input, true);
+    
+    if ($update && isset($update['update_id'])) {
+        try {
+            processUpdate($update);
+            http_response_code(200);
+            echo "OK";
+            logError("Update processed successfully: " . $update['update_id']);
+        } catch (Exception $e) {
+            logError("Error processing update: " . $e->getMessage());
+            http_response_code(500);
+            echo "Error";
+        }
+    } else {
+        http_response_code(200);
+        echo "Invalid update format";
+    }
+}
+
+// Status endpoint for monitoring
+function showStatus() {
+    header('Content-Type: text/html');
+    echo "<!DOCTYPE html>\n";
+    echo "<html>\n<head>\n";
+    echo "<title>Telegram Bot Status</title>\n";
+    echo "<style>\n";
+    echo "body { font-family: Arial, sans-serif; margin: 40px; background: #f0f0f0;

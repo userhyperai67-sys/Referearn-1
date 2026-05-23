@@ -1,0 +1,25 @@
+# Enable rewrite engine
+RewriteEngine On
+
+# Set default charset
+AddDefaultCharset UTF-8
+
+# Block access to sensitive files
+<FilesMatch "^(users\.json|error\.log|\.env|composer\.json|docker-compose\.yml|Dockerfile)$">
+    Order Allow,Deny
+    Deny from all
+</FilesMatch>
+
+# Disable directory browsing
+Options -Indexes
+
+# Custom error pages
+ErrorDocument 403 "Access Forbidden"
+ErrorDocument 404 "Page Not Found"
+
+# Handle webhook endpoint
+RewriteRule ^webhook$ webhook.php [L]
+
+# Force HTTPS (optional - for production)
+# RewriteCond %{HTTPS} off
+# RewriteRule ^(.*)$ https://%{HTTP_HOST}/$1 [R=301,L]
